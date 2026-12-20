@@ -250,3 +250,15 @@ def test_math_edit_leaves_the_anthropic_entries_out(monkeypatch, capsys):
 
 def test_tests_cannot_read_the_real_key():
     assert llm.anthropic_key() is None
+
+
+def test_connection_cut_while_the_body_streams_is_retried_and_priced(monkeypatch):
+    # the SDK does not wrap transport errors raised while it reads the SSE body (httpx2.RemoteProtocolError, ...)
+    monkeypatch.setattr(llm.time, "sleep", lambda s: None)
+    cut = httpx.RemoteProtocolError("peer closed connection without sending complete message body")
+    fake = Fake(Broken(cut, input_tokens=1_000_000, output_tokens=50_000), message([text("ok")], input_tokens=0,
+                                                                                  output_tokens=0))
+    r = llm.Anthropic(OPUS, api_key="k", client=fake).chat(MSGS)
+    assert len(fake.calls) == 2 and r["text"] == "ok"
+    assert r["cost"] == pytest.approx(4.0 + 1.0)
+    assert r["failed_attempts"][0]["error"].startswith("network:")

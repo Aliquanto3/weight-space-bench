@@ -205,6 +205,10 @@ class Anthropic:
 
     def chat(self, messages, max_retries=8):
         import anthropic
+        try:                                       # a cut while the body streams is NOT wrapped by the SDK
+            from httpx2 import TransportError
+        except ImportError:                        # older SDKs ran on httpx
+            from httpx import TransportError
         system = "\n\n".join(x["content"] for x in messages if x["role"] == "system")
         kw = {"model": self.m["model_id"], "max_tokens": self.m.get("max_output_tokens", 32000),
               "messages": [x for x in messages if x["role"] != "system"],
@@ -228,7 +232,7 @@ class Anthropic:
             try:
                 with self.client.messages.stream(**kw) as stream:
                     msg = stream.get_final_message()
-            except (anthropic.APIStatusError, anthropic.APIConnectionError) as e:
+            except (anthropic.APIStatusError, anthropic.APIConnectionError, TransportError) as e:
                 u = self._snapshot_usage(stream)
                 code = getattr(e, "status_code", None)
                 err = f"HTTP {code}: {str(e)[:500]}" if code is not None else f"network: {e}"
