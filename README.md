@@ -190,3 +190,20 @@ come from the paper's release (CC BY 4.0). See [THIRD_PARTY.md](THIRD_PARTY.md).
 
 The prompts, reference networks and PPO baselines come from the authors'
 [released logs](https://github.com/RikiyaT/lm_understand-logs). MinAtar is by Kenny Young and Tian Tian.
+
+## Anthropic API (fork)
+
+Claude models can also be called on the Anthropic API directly instead of OpenRouter: `claude-opus-5.5-anthropic` and
+`claude-sonnet-5.5-anthropic` in `config/models.toml` (`provider = "anthropic"`, official `anthropic` SDK, streaming,
+`output_config.effort = "high"`, 64,000 output tokens, no tools). Their results go in their own folders, apart from
+the OpenRouter ones, and the settings fingerprint is unchanged. The cost is computed from the reported token usage at
+the per-million-token prices written in the model's block.
+
+```
+set ANTHROPIC_API_KEY=...        (or a line ANTHROPIC_API_KEY=... in a `.env` file at the root, git-ignored)
+python -m weight_space_bench run claude-sonnet-5.5-anthropic            # method A
+python -m weight_space_bench policy run claude-sonnet-5.5-anthropic     # method B
+```
+
+A credit or authentication error stops the run without saving a reply, so a rerun resumes without paying twice. The key
+never enters the method B sandbox (its environment is rebuilt from scratch).

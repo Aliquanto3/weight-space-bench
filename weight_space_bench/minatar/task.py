@@ -15,7 +15,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from ..config import MINATAR_ASSETS, MINATAR_RESULTS, read_json, write_json
-from ..llm import NotIsolated, OpenRouter
+from ..llm import NotIsolated, OpenRouter, make_client
 from . import edits as E
 from . import play as P
 
@@ -44,7 +44,7 @@ def ask(model_cfg, game, d, text=None):
         return False
     p = prompt(game) if text is None else text
     (d / "prompt.txt").write_text(p, encoding="utf-8")
-    client = OpenRouter(model_cfg)
+    client = make_client(model_cfg, OpenRouter)
     t0 = time.time()
     try:
         r = client.chat([{"role": "system", "content": SYSTEM}, {"role": "user", "content": p}])

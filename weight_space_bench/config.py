@@ -50,7 +50,7 @@ def load_models(path=None):
 
 def model_by_name(name, path=None):
     for m in load_models(path):
-        if m["name"] == name or m["slug"] == name:
+        if m["name"] == name or m.get("slug") == name:
             return m
     raise SystemExit(f"model {name!r} is not in config/models.toml")
 

@@ -61,3 +61,27 @@ max_output_tokens = 64000
 # group = "OpenAI"
 # reasoning_effort = "high"
 # max_output_tokens = 64000
+
+# ---- fork: Claude models through the Anthropic API directly (key: ANTHROPIC_API_KEY or .env), priced per million
+# tokens (input / output). Results go to their own folders, apart from the OpenRouter ones above.
+[[model]]
+name = "claude-opus-5.5-anthropic"
+label = "Claude Opus 5.5 (API Anthropic)"
+provider = "anthropic"
+model_id = "claude-opus-5-5"
+group = "Anthropic"
+reasoning_effort = "high"
+max_output_tokens = 64000
+price_in_per_mtok = 4.0
+price_out_per_mtok = 20.0
+
+[[model]]
+name = "claude-sonnet-5.5-anthropic"
+label = "Claude Sonnet 5.5 (API Anthropic)"
+provider = "anthropic"
+model_id = "claude-sonnet-5-5"
+group = "Anthropic"
+reasoning_effort = "high"
+max_output_tokens = 64000
+price_in_per_mtok = 2.0
+price_out_per_mtok = 10.0
