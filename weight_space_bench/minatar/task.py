@@ -47,15 +47,23 @@ def ask(model_cfg, game, d, text=None):
     client = make_client(model_cfg, OpenRouter)
     t0 = time.time()
     try:
-        r = client.chat([{"role": "system", "content": SYSTEM}, {"role": "user", "content": p}])
+        try:
+            r = client.chat([{"role": "system", "content": SYSTEM}, {"role": "user", "content": p}])
+        except Exception as e:
+            # billed attempts of a call that brought no reply: kept, so the run's cost is the sum of the `cost` of
+            # response.json and failed_attempts.json (only the Anthropic client reports them)
+            if getattr(e, "failed_attempts", None):
+                write_json(d / "failed_attempts.json", (read_json(d / "failed_attempts.json") or []) + e.failed_attempts)
+            raise
     except NotIsolated as e:
         write_json(d / "invalid.json", {"reason": f"not tool-free: {e}"})
         return False
+    extra = {"failed_attempts": r["failed_attempts"]} if r.get("failed_attempts") else {}
     write_json(d / "response.json", {"model": model_cfg, "usage": r["usage"], "cost": r["cost"], "audit": r["audit"],
                                      "discarded_not_tool_free": r["discarded_not_tool_free"], "effort": r["effort"],
                                      "max_tokens": r.get("max_tokens"), "finish": r["finish"],
                                      "provider": r["provider"], "s": round(time.time() - t0, 1),
-                                     "reasoning": r["reasoning"]})
+                                     "reasoning": r["reasoning"], **extra})
     (d / "reply.md").write_text(r["text"], encoding="utf-8")
     return True
 

@@ -138,6 +138,7 @@ class OpenRouter:
 
 # ---- Anthropic API (fork): Claude models called directly, not through OpenRouter -------------------------------------
 STOP_REASONS = {"end_turn": "stop", "stop_sequence": "stop", "max_tokens": "length"}
+DOTENV = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env")
 
 
 def anthropic_key(env=None, dotenv=None):
@@ -145,10 +146,9 @@ def anthropic_key(env=None, dotenv=None):
     key = (os.environ if env is None else env).get("ANTHROPIC_API_KEY")
     if key and key.strip():
         return key.strip()
-    from pathlib import Path
-    path = Path(dotenv) if dotenv else Path(__file__).resolve().parent.parent / ".env"
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        with open(dotenv or DOTENV, encoding="utf-8") as f:
+            lines = f.read().splitlines()
     except OSError:
         return None
     for line in lines:
@@ -158,9 +158,18 @@ def anthropic_key(env=None, dotenv=None):
     return None
 
 
+def _usage(u):
+    if u is None:
+        return {}
+    return u.model_dump() if hasattr(u, "model_dump") else dict(u)
+
+
 class Anthropic:
-    """Messages API of Anthropic, streaming (64,000 output tokens need it), no tools, adaptive thinking left on
-    (always on for Opus 5.5 / Sonnet 5.5; its tokens count in max_tokens). Same `chat` contract as OpenRouter."""
+    """Messages API of Anthropic, streaming (64,000 output tokens need it), no tools, adaptive thinking with the
+    effort of the model's block (its tokens count in max_tokens). Same `chat` contract as OpenRouter: a reply received
+    in full is always returned (even empty, even a refusal), never re-bought; only transient errors (429, 5xx, 529,
+    network, an error event in the stream) are retried. The usage of a failed attempt that was billed is priced and
+    added to the next reply's cost, or carried by the exception (`failed_attempts`) when no reply comes."""
 
     def __init__(self, model_cfg, api_key=None, client=None, dotenv=None):
         self.m = model_cfg
@@ -183,11 +192,23 @@ class Anthropic:
             + 0.1 * (u.get("cache_read_input_tokens") or 0)
         return (fresh * pin + (u.get("output_tokens") or 0) * pout) / 1e6
 
+    @staticmethod
+    def _snapshot_usage(stream):
+        """Usage received (message_start / message_delta) by a stream that then failed, or {} if none."""
+        if stream is None:
+            return {}
+        try:
+            snap = stream.current_message_snapshot
+        except Exception:  # noqa: BLE001 - no message_start received
+            return {}
+        return _usage(getattr(snap, "usage", None))
+
     def chat(self, messages, max_retries=8):
         import anthropic
         system = "\n\n".join(x["content"] for x in messages if x["role"] == "system")
         kw = {"model": self.m["model_id"], "max_tokens": self.m.get("max_output_tokens", 32000),
-              "messages": [x for x in messages if x["role"] != "system"]}
+              "messages": [x for x in messages if x["role"] != "system"],
+              "thinking": {"type": "adaptive", "display": "summarized"}}
         if system:
             kw["system"] = system
         if self.effort:
@@ -195,47 +216,63 @@ class Anthropic:
         assert not any(k in kw for k in ("tools", "tool_choice", "mcp_servers")), "no tools allowed"
         delay = 10
         err = "no attempt"
+        lost = []                                  # failed attempts that were billed (usage received)
+
+        def fail(exc):
+            exc.failed_attempts = lost
+            return exc
+
         for attempt in range(max_retries):
             t0 = time.time()
+            stream = None
             try:
                 with self.client.messages.stream(**kw) as stream:
                     msg = stream.get_final_message()
-            except (anthropic.AuthenticationError, anthropic.PermissionDeniedError) as e:
-                raise LLMError(f"HTTP {e.status_code}: {e}") from None
-            except anthropic.APIStatusError as e:
-                err = f"HTTP {e.status_code}: {str(e)[:500]}"
-                low = str(e).lower()
-                if e.status_code == 402 or "credit balance" in low or "billing" in low:
-                    raise LLMError(err) from None
-                if e.status_code < 500 and e.status_code not in (408, 409, 429):
-                    if any(s in low for s in ("context", "too long", "maximum", "tokens")):
-                        raise ContextTooLong(err) from None
-                    raise LLMError(err) from None
-                # 429, 500, 529 (overloaded) and the like: retried below
-            except (anthropic.APIConnectionError, anthropic.APITimeoutError) as e:
-                err = f"network: {e}"
+            except (anthropic.APIStatusError, anthropic.APIConnectionError) as e:
+                u = self._snapshot_usage(stream)
+                code = getattr(e, "status_code", None)
+                err = f"HTTP {code}: {str(e)[:500]}" if code is not None else f"network: {e}"
+                if u:
+                    lost.append({"attempt": attempt + 1, "error": err[:300], "usage": u, "cost": self.cost(u)})
+                if isinstance(e, anthropic.APIStatusError) and code >= 400:   # below 400: error event mid-stream
+                    low = str(e).lower()
+                    if code in (401, 402, 403) or "credit balance" in low or "billing" in low:
+                        raise fail(LLMError(err)) from None
+                    if (code in (400, 422) and kw["max_tokens"] > 32000
+                            and any(s in low for s in ("max_tokens", "max tokens", "max_output", "output tokens"))):
+                        print(f"  [llm] max_tokens {kw['max_tokens']} rejected; using 32000", flush=True)
+                        kw["max_tokens"] = 32000
+                        continue
+                    if code < 500 and code not in (408, 409, 429):
+                        if any(s in low for s in ("context", "too long", "maximum", "tokens")):
+                            raise fail(ContextTooLong(err)) from None
+                        raise fail(LLMError(err)) from None
+                # 429, 5xx, 529 (overloaded), network, error event in the stream: retried below
             else:
                 blocks = msg.content or []
+                u = _usage(msg.usage)
                 if any(b.type in ("tool_use", "server_tool_use") for b in blocks):
-                    raise NotIsolated(f"{self.m['model_id']}: the reply used tools")
+                    lost.append({"attempt": attempt + 1, "error": "reply used tools", "usage": u, "cost": self.cost(u)})
+                    raise fail(NotIsolated(f"{self.m['model_id']}: the reply used tools"))
                 text = "".join(b.text for b in blocks if b.type == "text")
                 thinking = "".join(getattr(b, "thinking", "") or "" for b in blocks if b.type == "thinking")
-                fin = STOP_REASONS.get(msg.stop_reason, msg.stop_reason)
-                if not text.strip() and fin not in ("stop", "length"):
-                    err = f"empty reply (stop_reason={msg.stop_reason})"
-                else:
-                    u = msg.usage.model_dump() if hasattr(msg.usage, "model_dump") else dict(msg.usage)
-                    inp = (u.get("input_tokens") or 0) + (u.get("cache_creation_input_tokens") or 0) \
-                        + (u.get("cache_read_input_tokens") or 0)
-                    return {"text": text, "reasoning": thinking or None,
-                            "usage": {"prompt_tokens": inp, "completion_tokens": u.get("output_tokens") or 0, **u},
-                            "audit": {"tool_free": True, "found": []}, "effort": self.effort,
-                            "max_tokens": kw["max_tokens"], "discarded_not_tool_free": 0, "cost": self.cost(u),
-                            "finish": fin, "provider": "anthropic", "s": round(time.time() - t0, 1)}
+                inp = (u.get("input_tokens") or 0) + (u.get("cache_creation_input_tokens") or 0) \
+                    + (u.get("cache_read_input_tokens") or 0)
+                # a reply received in full is a real outcome (empty, cut at the limit or refused): never re-bought
+                out = {"text": text, "reasoning": thinking or None,
+                       "usage": {"prompt_tokens": inp, "completion_tokens": u.get("output_tokens") or 0, **u},
+                       "audit": {"tool_free": True, "found": []}, "effort": self.effort,
+                       "max_tokens": kw["max_tokens"], "discarded_not_tool_free": 0,
+                       "cost": self.cost(u) + sum(x["cost"] for x in lost),
+                       "finish": STOP_REASONS.get(msg.stop_reason, msg.stop_reason), "provider": "anthropic",
+                       "s": round(time.time() - t0, 1)}
+                if lost:
+                    out["failed_attempts"] = lost
+                return out
             print(f"  [llm] attempt {attempt + 1} failed: {err}; retrying in {delay}s", flush=True)
             time.sleep(delay)
             delay = min(delay * 2, 600)
-        raise LLMError(err)
+        raise fail(LLMError(err))
 
 
 def make_client(model_cfg, openrouter=OpenRouter):

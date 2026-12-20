@@ -43,6 +43,13 @@ class Fake:
         return _Ctx(out)
 
 
+class Broken:
+    """A stream that received message_start (and maybe message_delta) usage, then failed with `err`."""
+
+    def __init__(self, err, **usage):
+        self.err, self.usage = err, usage
+
+
 class _Ctx:
     def __init__(self, msg):
         self.msg = msg
@@ -53,7 +60,14 @@ class _Ctx:
     def __exit__(self, *a):
         return False
 
+    @property
+    def current_message_snapshot(self):
+        assert isinstance(self.msg, Broken) and self.msg.usage
+        return NS(usage=NS(model_dump=lambda: dict(self.msg.usage)))
+
     def get_final_message(self):
+        if isinstance(self.msg, Broken):
+            raise self.msg.err
         return self.msg
 
 
@@ -69,8 +83,9 @@ def test_request_is_streaming_toolless_with_effort_and_64k_budget():
     fake = Fake(message([thinking("hmm"), text("ab"), text("cd")]))
     r = llm.Anthropic(OPUS, api_key="k", client=fake).chat(MSGS)
     assert fake.calls == [{"model": "claude-opus-5-5", "max_tokens": 64000, "system": "SYS",
-                           "messages": [{"role": "user", "content": "PROMPT"}], "output_config": {"effort": "high"}}]
-    assert "tools" not in fake.calls[0] and "thinking" not in fake.calls[0]
+                           "messages": [{"role": "user", "content": "PROMPT"}], "output_config": {"effort": "high"},
+                           "thinking": {"type": "adaptive", "display": "summarized"}}]
+    assert "tools" not in fake.calls[0]
     assert (r["text"], r["reasoning"], r["finish"], r["provider"]) == ("abcd", "hmm", "stop", "anthropic")
     assert (r["effort"], r["max_tokens"], r["audit"]) == ("high", 64000, {"tool_free": True, "found": []})
 
@@ -174,3 +189,64 @@ def test_api_key_never_reaches_the_policy_sandbox(monkeypatch):
                   "    raise ValueError(sorted(env) + [v for v in env.values() if 'sk-ant' in v])\n")
     out = faulty(leak, episodes=1)
     assert "sk-ant" not in out and "ANTHROPIC" not in out
+
+
+@pytest.mark.parametrize("stop", ["refusal", "pause_turn", "end_turn", "max_tokens"])
+def test_a_reply_received_in_full_is_never_rebought_even_empty(stop):
+    fake = Fake(message([], stop=stop), message([text("never asked")]))
+    r = llm.Anthropic(OPUS, api_key="k", client=fake).chat(MSGS)
+    assert len(fake.calls) == 1 and r["text"] == ""
+    assert r["finish"] == {"end_turn": "stop", "max_tokens": "length"}.get(stop, stop)
+    assert r["cost"] == pytest.approx(1000 * 4e-6 + 2000 * 20e-6)
+
+
+def test_max_tokens_rejected_falls_back_to_32000_like_openrouter():
+    fake = Fake(status_error(anthropic.BadRequestError, 400, "max_tokens: 64000 > 32000, the maximum allowed"),
+                message([text("ok")]))
+    r = llm.Anthropic(OPUS, api_key="k", client=fake).chat(MSGS)
+    assert [c["max_tokens"] for c in fake.calls] == [64000, 32000] and r["max_tokens"] == 32000
+
+
+def test_error_event_in_the_stream_is_retried_and_its_billed_usage_added_to_the_cost(monkeypatch):
+    monkeypatch.setattr(llm.time, "sleep", lambda s: None)
+    mid = status_error(anthropic.APIStatusError, 200, "Overloaded")       # error event after HTTP 200
+    fake = Fake(Broken(mid, input_tokens=1_000_000, output_tokens=100_000),
+                Broken(anthropic.APIConnectionError(request=httpx.Request("POST", "https://x")), input_tokens=500_000),
+                message([text("ok")], input_tokens=0, output_tokens=0))
+    r = llm.Anthropic(OPUS, api_key="k", client=fake).chat(MSGS)
+    assert len(fake.calls) == 3 and r["text"] == "ok"
+    assert r["cost"] == pytest.approx(4.0 + 2.0 + 2.0)
+    assert [x["attempt"] for x in r["failed_attempts"]] == [1, 2]
+
+
+def test_billed_attempts_of_a_call_without_reply_go_to_failed_attempts_json(tmp_path, monkeypatch):
+    monkeypatch.setattr(llm.time, "sleep", lambda s: None)
+    fake = Fake(*[Broken(status_error(anthropic.InternalServerError, 529, "Overloaded"), input_tokens=1_000_000)] * 2,
+                status_error(anthropic.InternalServerError, 500))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    monkeypatch.setattr(llm.Anthropic, "chat", lambda self, m, max_retries=3, _c=llm.Anthropic.chat: _c(self, m, 3))
+    monkeypatch.setattr(anthropic, "Anthropic", lambda **kw: fake)
+    d = tmp_path / "breakout" / "attempt_1"
+    d.mkdir(parents=True)
+    with pytest.raises(llm.LLMError):
+        A.ask(OPUS, "breakout", d)
+    lost = read_json(d / "failed_attempts.json")
+    assert [x["cost"] for x in lost] == pytest.approx([4.0, 4.0]) and not (d / "reply.md").exists()
+
+
+def test_math_edit_leaves_the_anthropic_entries_out(monkeypatch, capsys):
+    from weight_space_bench.math_edit import cli
+    monkeypatch.setattr(sys, "argv", ["x", "run", "claude-opus-5.5-anthropic"])
+    with pytest.raises(SystemExit, match="OpenRouter only"):
+        cli.main()
+    seen = []
+    monkeypatch.setattr(cli, "need_setup", lambda: None)
+    monkeypatch.setattr(cli, "cmd_run", lambda names, cfg: seen.extend(names))
+    monkeypatch.setattr(sys, "argv", ["x", "run", "all"])
+    cli.main()
+    assert seen == [m["name"] for m in load_models() if m.get("provider") != "anthropic"]
+    assert "claude-opus-5.5" in seen and not any(n.endswith("-anthropic") for n in seen)
+
+
+def test_tests_cannot_read_the_real_key():
+    assert llm.anthropic_key() is None

@@ -83,8 +83,17 @@ def main():
     ap.add_argument("--cache", default=str(DATA / "cache"), help="download cache for setup")
     a = ap.parse_args()
     cfg = load_config(a.config)
-    all_models = [m["name"] for m in load_models()]
-    names = all_models if a.target == "all" else [model_by_name(a.target)["name"]]
+    # the editing session drives OpenRouter only: the Anthropic API entries of the fork (provider = "anthropic") are
+    # left out of `all` and refused by name
+    all_models = [m["name"] for m in load_models() if m.get("provider") != "anthropic"]
+    if a.target == "all":
+        names = all_models
+    else:
+        m = model_by_name(a.target)
+        if m.get("provider") == "anthropic":
+            sys.exit(f"{m['name']}: math-edit runs through OpenRouter only; use the OpenRouter entry "
+                     f"(e.g. {m['name'].removesuffix('-anthropic')}) instead")
+        names = [m["name"]]
 
     if a.cmd == "setup":
         from .setup_data import main as setup

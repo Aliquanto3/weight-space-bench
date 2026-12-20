@@ -34,6 +34,7 @@ def collect(cfg, pcfg, root=None, models=None):
                 d = mroot / g / f"attempt_{k}"
                 if (d / "invalid.json").exists():
                     row["excluded"] = "used tools (not isolated)"
+                row["cost"] += sum(x.get("cost") or 0 for x in read_json(d / "failed_attempts.json") or [])
                 r = read_json(d / "response.json")
                 if r:
                     row["cost"] += r.get("cost") or 0
