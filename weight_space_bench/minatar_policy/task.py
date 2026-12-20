@@ -103,6 +103,10 @@ def _episodes(args):
             for s in seeds:
                 env.seed(int(s))
                 env.reset()
+                # MinAtar's wrapper keeps the previous episode's last action for the sticky repeat; method A's scorer
+                # inherits it, so its scores shift slightly with the worker count. Reset it: every episode starts
+                # as on a fresh environment and the score does not depend on `workers`.
+                env.last_action = 0
                 deadline = time.monotonic() + float(limits["episode_timeout_s"])
                 box.episode(s, deadline)
                 total, steps, done = 0.0, 0, False

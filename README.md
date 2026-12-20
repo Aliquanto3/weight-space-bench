@@ -118,7 +118,9 @@ The policy plays the same 1,000 seeded episodes in a sandbox:
 A policy that can't be read, crashes, returns an invalid action or runs out of time is scored as random play, just as
 an unreadable network is the all-zero network. Scores use the same normalization and the same median as the
 leaderboard. Results go to `results/minatar_policy/` (`leaderboard_b.md`, `leaderboard_b.csv`), apart from method A's
-results and from `leaderboard/`.
+results and from `leaderboard/`. One difference: method B resets the sticky action at the start of each episode.
+MinAtar's wrapper carries the previous episode's last action over, so method A's scores shift slightly with the
+number of workers. With the reset, method B's scores don't depend on it.
 
 ```bash
 python -m weight_space_bench policy prompt breakout          # show the method B prompt (no API call)
