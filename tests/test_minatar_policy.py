@@ -111,6 +111,27 @@ def test_a_policy_failing_every_call_plays_exactly_like_method_as_null_network(s
     assert s["first_fault"] == {"seed": seed, "step": 0, "cause": "ZeroDivisionError: division by zero"}
 
 
+@pytest.mark.parametrize("seed", [0, 3])
+def test_a_faulty_step_plays_the_null_networks_action_at_that_step(seed):
+    # the policy answers only on the first observation, with the action method A's null network draws there, and
+    # fails afterwards: every later fallback must still be A's draw at that step (not shifted by the good step)
+    import numpy as np
+    env = P._env("breakout")
+    env.seed(seed)
+    env.reset()
+    src = [[env.env.channels[n] for n in names] for names in P.CHANNELS["breakout"]]
+    x = np.zeros((10, 10, 6), bool)
+    for ch, idx in enumerate(src):
+        if idx:
+            x[:, :, ch] = env.state()[:, :, idx].any(-1)
+    first = int(np.random.default_rng([1, seed]).choice(6, p=B.UNIFORM))
+    code = (f"import numpy as np\n\ndef policy(obs):\n    if np.packbits(obs.reshape(-1)).tobytes().hex() == "
+            f"{np.packbits(x.reshape(-1)).tobytes().hex()!r}:\n        return {first}\n    return 1 / 0\n")
+    s = B.score(code, "breakout", LIMITS, episodes=1, seed=seed, workers=1)
+    a = P.score(E.zeros(), "breakout", episodes=1, seed=seed, workers=1)
+    assert {k: s[k] for k in a} == a and s["faulty_steps"] < s["steps"]
+
+
 def test_occasional_faults_are_counted_and_do_not_null_the_attempt():
     code = FOLLOW_BALL.replace("    return 1 if b < p else 3 if b > p else 0\n",
                                "    if b == p:\n        raise ValueError('aligned')\n    return 1 if b < p else 3\n")

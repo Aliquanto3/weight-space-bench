@@ -125,10 +125,13 @@ def _episodes(args):
                     for ch, idx in enumerate(src):
                         if idx:
                             x[:, :, ch] = st[:, :, idx].any(-1)
+                    # drawn at every step, as method A does: a faulty step plays exactly the all-zero network's
+                    # action at this step, whatever the earlier steps did
+                    zero = int(rng.choice(6, p=UNIFORM))
                     a, used, cause = box.act(x)
                     out["cpu"] += used
-                    if a is None:                            # the all-zero network's action at this step
-                        a = int(rng.choice(6, p=UNIFORM))
+                    if a is None:
+                        a = zero
                         out["faults"] += 1
                         if out["first_fault"] is None:
                             out["first_fault"] = {"seed": int(s), "step": steps, "cause": cause}
