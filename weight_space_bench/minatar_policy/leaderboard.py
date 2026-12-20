@@ -26,7 +26,8 @@ def collect(cfg, pcfg, root=None, models=None):
         if not mroot.exists():
             continue
         row = {"name": m["name"], "label": m.get("label", m["name"]), "group": m.get("group", ""), "excluded": None,
-               "cost": 0.0, "in_tokens": 0, "out_tokens": 0, "replies": 0, "null": 0, "effort": set()}
+               "cost": 0.0, "in_tokens": 0, "out_tokens": 0, "replies": 0, "null": 0, "faulty": 0, "steps": 0,
+               "effort": set()}
         for g in games:
             vals = []
             for k in range(1, n + 1):
@@ -44,6 +45,8 @@ def collect(cfg, pcfg, root=None, models=None):
                 if s:
                     vals.append(s["mean"])
                     row["null"] += bool(s.get("null"))
+                    row["faulty"] += s.get("faulty_steps") or 0
+                    row["steps"] += s.get("steps") or 0
             row[g] = statistics.mean(vals) if len(vals) == n else None
             row[g + "_best"] = max(vals) if vals else None
             if row[g] is None and not row["excluded"]:
@@ -68,15 +71,19 @@ def main(root=None, models=None, cfg=None, pcfg=None):
     out = ["## Method B (fork): Python policies written from scratch", "",
            ("Same games, prompts (output instruction aside), models and scoring as the leaderboard test. Score = "
             "median over the three games of the normalized score (0 = random play, 100 = PPO 500M). Null = attempts "
-            "scored as random play (unreadable, failing, invalid or too slow policy)."), "",
-           f"| # | model | score | {head} | null | API cost | tokens in / out per reply |",
-           "|---|---|---|" + "---|" * len(games) + "---|---|---|"]
+            "scored as random play (unreadable policy, or over the total time). Faulty steps = calls that failed, "
+            "returned an invalid action or ran over time, replaced by a random action."), "",
+           f"| # | model | score | {head} | null | faulty steps | API cost | tokens in / out per reply |",
+           "|---|---|---|" + "---|" * len(games) + "---|---|---|---|"]
     for i, r in enumerate(ranked, 1):
         cells = " | ".join(f"{r[g]:.1f} / {100 * r['norm'][g]:.0f}%" for g in games)
         per = max(1, r["replies"]) * 1000
         tok = f"{r['in_tokens'] / per:.1f}k / {r['out_tokens'] / per:.1f}k"
-        out.append(f"| {i} | {r['label']} | **{r['score']:.1f}** | {cells} | {r['null']} | ${r['cost']:.2f} | {tok} |")
-    out.append("| | *random play* | *0.0* | " + " | ".join(f"{rnd[g]['mean']:.2f} / 0%" for g in games) + " | | | |")
+        faulty = f"{100 * r['faulty'] / max(1, r['steps']):.2f}%"
+        out.append(f"| {i} | {r['label']} | **{r['score']:.1f}** | {cells} | {r['null']} | {faulty} | ${r['cost']:.2f} "
+                   f"| {tok} |")
+    floor = " | ".join(f"{rnd[g]['mean']:.2f} / 0%" for g in games)
+    out.append(f"| | *random play* | *0.0* | {floor} | | | | |")
     excl = [r for r in rows if r["excluded"]]
     if excl:
         out += ["", "Not ranked:", ""] + [f"- {r['label']}: {r['excluded']}" for r in excl]
@@ -87,15 +94,16 @@ def main(root=None, models=None, cfg=None, pcfg=None):
         w = csv.writer(f)
         w.writerow(["rank", "model", "lab", "method", "score"]
                    + [f"{g}_{x}" for g in games for x in ("raw", "best", "norm")]
-                   + ["null_attempts", "effort", "cost_usd", "replies", "in_tokens", "out_tokens", "excluded"])
+                   + ["null_attempts", "faulty_steps", "policy_steps", "effort", "cost_usd", "replies", "in_tokens",
+                      "out_tokens", "excluded"])
         for i, r in enumerate(ranked, 1):
             w.writerow([i, r["label"], r["group"], "B", round(r["score"], 2)]
                        + [v for g in games for v in (round(r[g], 3), round(r[g + "_best"], 3), round(r["norm"][g], 4))]
-                       + [r["null"], r["effort"], round(r["cost"], 4), r["replies"], r["in_tokens"], r["out_tokens"],
-                          ""])
+                       + [r["null"], r["faulty"], r["steps"], r["effort"], round(r["cost"], 4), r["replies"],
+                          r["in_tokens"], r["out_tokens"], ""])
         for r in excl:
             w.writerow(["", r["label"], r["group"], "B", ""] + [""] * (3 * len(games))
-                       + [r["null"], r["effort"], round(r["cost"], 4), r["replies"], r["in_tokens"], r["out_tokens"],
-                          r["excluded"]])
+                       + [r["null"], r["faulty"], r["steps"], r["effort"], round(r["cost"], 4), r["replies"],
+                          r["in_tokens"], r["out_tokens"], r["excluded"]])
     print(md)
     return rows

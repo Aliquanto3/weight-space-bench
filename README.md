@@ -110,17 +110,30 @@ message, models, effort, 64k budget, one reply, no tools, nothing run), the mode
 `policy(obs) -> int` instead of the network's weights. `obs` is the network's input as a `(10, 10, 6)` boolean array.
 The policy plays the same 1,000 seeded episodes in a sandbox:
 
-- an isolated child process (`python -I`), started in an empty temporary directory;
+- an isolated child process (`python -I`), started in an empty temporary directory with an environment rebuilt from
+  scratch (no API key reaches it);
 - only `math`, `random` and `numpy` can be imported;
-- an audit hook blocks files, sockets, processes and ctypes;
-- time limits per step and per episode, and a memory cap (`config/minatar_policy.toml`).
+- an audit hook blocks files, sockets, processes, ctypes, frame inspection and hand-made code objects;
+- the policy is stateless, like the network: its module's globals are put back before every call, and every episode
+  starts on a fresh load with all module namespaces restored. Residual: an in-place change to a mutable object (a
+  list held by the module, a mutable default argument) lasts until the end of the episode;
+- time limits in CPU time of the child, per load, per call and for the whole attempt, and a memory cap
+  (`config/minatar_policy.toml`); a call that hangs is killed after 3x + 2 s of wall-clock time and the child restarts.
 
-A policy that can't be read, crashes, returns an invalid action or runs out of time is scored as random play, just as
-an unreadable network is the all-zero network. Scores use the same normalization and the same median as the
-leaderboard. Results go to `results/minatar_policy/` (`leaderboard_b.md`, `leaderboard_b.csv`), apart from method A's
-results and from `leaderboard/`. One difference: method B resets the sticky action at the start of each episode.
+A call that fails, returns an invalid action or runs over time is a *faulty step*: the harness plays the action that
+method A's all-zero network would take at that step (uniform, from the same per-episode generator) and counts it
+(`faulty_steps` in `score.json` and in the table). A policy that can't be read or loaded, or that runs over the
+attempt's total time, is scored as random play, just as an unreadable network is the all-zero network. A policy close
+to a time limit can tip either way from one run to the next. Scores use the same normalization and the same median as
+the leaderboard. Results go to `results/minatar_policy/` (`leaderboard_b.md`, `leaderboard_b.csv`), apart from method
+A's results and from `leaderboard/`. One difference: method B resets the sticky action at the start of each episode.
 MinAtar's wrapper carries the previous episode's last action over, so method A's scores shift slightly with the
-number of workers. With the reset, method B's scores don't depend on it.
+number of workers. With the reset, method B's scores don't depend on it. The gap measured on the random-play floor is
+negligible (+0.04 % of the normalized score).
+
+The sandbox guards against accidents in model-written code; it is not a security boundary against a deliberate
+exploit (numpy can view arbitrary memory through `__array_interface__`). The fork has no CI: run the tests below
+before scoring.
 
 ```bash
 python -m weight_space_bench policy prompt breakout          # show the method B prompt (no API call)

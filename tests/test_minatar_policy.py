@@ -12,7 +12,7 @@ from weight_space_bench.minatar import task as A
 from weight_space_bench.minatar_policy import leaderboard as LB
 from weight_space_bench.minatar_policy import task as B
 
-LIMITS = {"step_timeout_s": 2.0, "episode_timeout_s": 30.0, "memory_mb": 512}
+LIMITS = {"load_timeout_s": 10.0, "step_timeout_s": 2.0, "attempt_timeout_s": 600.0, "memory_mb": 512}
 
 CONSTANT = "def policy(obs):\n    return 0\n"
 FOLLOW_BALL = """import numpy as np
@@ -32,9 +32,17 @@ def reply(code, lang="python"):
 
 
 def fail(code, limits=LIMITS, episodes=2):
+    """The whole attempt is null -> its cause."""
     s = B.score(code, "breakout", limits, episodes=episodes, workers=1)
     assert set(s) == {"failure"}, s
     return s["failure"]["cause"]
+
+
+def faulty(code, limits=LIMITS, episodes=2, max_steps=10000):
+    """Every call fails -> the cause of the first one (the attempt itself is scored)."""
+    s = B.score(code, "breakout", limits, episodes=episodes, max_steps=max_steps, workers=1)
+    assert "failure" not in s and s["faulty_steps"] == s["steps"] > 0, s
+    return s["first_fault"]["cause"]
 
 
 # ---- prompt and reading the reply
@@ -49,8 +57,10 @@ def test_prompt_keeps_game_and_input_and_swaps_output_instruction(game):
     for gone in ("```edits", "THE NETWORK", "HOW TO WRITE THE WEIGHTS", "logits"):
         assert gone not in b
     assert "policy(obs) -> int" in b and "shape (10, 10, 6)" in b
-    assert "within 1 s and a whole episode within 60 s" in b
-    assert b.rstrip().endswith("return 0                            # the action number\n```")
+    assert "must depend only on obs: any state is discarded" in b
+    assert "10 s to load the code, 1 s per call, and 3600 s for all the calls" in b
+    assert b.rstrip().endswith("def policy(obs):\n    return 0   # the action number\n```")
+    assert "argwhere" not in b[b.index("THE POLICY:"):]      # no coding hint that method A's prompt lacks
 
 
 def test_last_block_reads_the_last_python_block_and_flags_a_cut_reply():
@@ -91,15 +101,46 @@ def test_episode_cut_at_max_steps():
     assert s["mean_length"] <= 7
 
 
-# ---- the sandbox: hostile, failing, slow or invalid policies are null
+# ---- faulty steps: the all-zero network's action; null only when unloadable or over the total time
+
+@pytest.mark.parametrize("seed", [0, 3])
+def test_a_policy_failing_every_call_plays_exactly_like_method_as_null_network(seed):
+    s = B.score("def policy(obs):\n    return 1 / 0\n", "breakout", LIMITS, episodes=1, seed=seed, workers=1)
+    a = P.score(E.zeros(), "breakout", episodes=1, seed=seed, workers=1)   # one episode: no sticky carry-over
+    assert {k: s[k] for k in a} == a and s["faulty_steps"] == s["steps"]
+    assert s["first_fault"] == {"seed": seed, "step": 0, "cause": "ZeroDivisionError: division by zero"}
+
+
+def test_occasional_faults_are_counted_and_do_not_null_the_attempt():
+    code = FOLLOW_BALL.replace("    return 1 if b < p else 3 if b > p else 0\n",
+                               "    if b == p:\n        raise ValueError('aligned')\n    return 1 if b < p else 3\n")
+    s = B.score(code, "breakout", LIMITS, episodes=12, workers=1)
+    assert 0 < s["faulty_steps"] < s["steps"] and s["first_fault"]["cause"] == "ValueError: aligned"
+    assert s["mean"] > B.score(CONSTANT, "breakout", LIMITS, episodes=12, workers=1)["mean"] + 2
+    assert B.score(code, "breakout", LIMITS, episodes=12, workers=3) == s
+
+
+def test_crash_and_invalid_actions_are_faulty_steps():
+    assert faulty("def policy(obs):\n    return 7\n") == "ValueError: policy returned 7, not an int from 0 to 5"
+    assert faulty("def policy(obs):\n    return '1'\n").startswith("ValueError: policy returned '1'")
+    assert faulty("def policy(obs):\n    return True\n").startswith("ValueError: policy returned True")
+
+
+def test_unloadable_code_is_null():
+    assert fail("def act(obs):\n    return 0\n") == "TypeError: the code defines no function policy(obs)"
+    assert fail("def policy(obs)\n    return 0\n").startswith("SyntaxError")
+    assert fail("raise RuntimeError('boom')\n\ndef policy(obs):\n    return 0\n") == "RuntimeError: boom"
+
+
+# ---- the sandbox: no file, network, process, secret or protocol access
 
 def test_open_a_file_fails_and_writes_nothing(tmp_path):
     target = tmp_path / "pwned.txt"
-    cause = fail(f"def policy(obs):\n    open({str(target)!r}, 'w').write('x')\n    return 0\n")
+    cause = faulty(f"def policy(obs):\n    open({str(target)!r}, 'w').write('x')\n    return 0\n")
     assert cause.startswith("NameError") and "open" in cause
-    cause = fail(f"import random\n\ndef policy(obs):\n    random._os.open({str(target)!r}, 0o101)\n    return 0\n")
+    cause = faulty(f"import random\n\ndef policy(obs):\n    random._os.open({str(target)!r}, 0o101)\n    return 0\n")
     assert cause == "PermissionError: blocked in the sandbox: open"   # os.open raises the "open" event
-    cause = fail(f"import numpy as np\n\ndef policy(obs):\n    np.save({str(target)!r}, obs)\n    return 0\n")
+    cause = faulty(f"import numpy as np\n\ndef policy(obs):\n    np.save({str(target)!r}, obs)\n    return 0\n")
     assert cause == "PermissionError: blocked in the sandbox: open"
     assert not target.exists() and not (tmp_path / "pwned.txt.npy").exists()
 
@@ -108,44 +149,94 @@ def test_network_and_processes_are_blocked():
     assert fail("import socket\n\ndef policy(obs):\n    return 0\n") == \
         "ImportError: import of 'socket' is not allowed (only math, random and numpy)"
     assert fail("import urllib.request\n\ndef policy(obs):\n    return 0\n").startswith("ImportError")
-    assert fail("import random\n\ndef policy(obs):\n    random._os.system('echo hi')\n    return 0\n") == \
+    assert faulty("import random\n\ndef policy(obs):\n    random._os.system('echo hi')\n    return 0\n") == \
         "PermissionError: blocked in the sandbox: os.system"
 
 
 def test_frame_escape_to_the_harness_globals_is_blocked():
     code = ("def policy(obs):\n    try:\n        1 / 0\n    except ZeroDivisionError as e:\n"
             "        e.__traceback__.tb_frame.f_back.f_globals['sys'].modules['os'].system('echo hi')\n    return 0\n")
-    assert fail(code) == "PermissionError: blocked in the sandbox: object.__getattr__"
+    assert faulty(code) == "PermissionError: blocked in the sandbox: object.__getattr__"
 
 
-def test_crash_invalid_action_and_missing_function_are_null():
-    assert fail("def policy(obs):\n    return 1 / 0\n") == "ZeroDivisionError: division by zero"
-    assert fail("def policy(obs):\n    return 7\n") == "ValueError: policy returned 7, not an int from 0 to 5"
-    assert fail("def policy(obs):\n    return '1'\n").startswith("ValueError: policy returned '1'")
-    assert fail("def policy(obs):\n    return True\n").startswith("ValueError: policy returned True")
-    assert fail("def act(obs):\n    return 0\n") == "TypeError: the code defines no function policy(obs)"
-    assert fail("def policy(obs)\n    return 0\n").startswith("SyntaxError")
+SYS = "import numpy as np\n\nS = np._core.numeric.sys          # sys, reached through a numpy module\n\n"
 
 
-def test_print_does_not_break_the_protocol():
+def test_sys_reached_through_numpy_gives_no_secret_no_file_and_no_hand_made_code(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test-secret")
+    leak = SYS + ("def policy(obs):\n    env = S.modules['os'].environ\n"
+                  "    raise ValueError(sorted(env) + [v for v in env.values() if 'sk-or' in v])\n")
+    assert faulty(leak, episodes=1) == \
+        "ValueError: ['MKL_NUM_THREADS', 'OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'SYSTEMROOT']" \
+        if sys.platform == "win32" else "ValueError: ['MKL_NUM_THREADS', 'OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS']"
+    target = tmp_path / "x.txt"
+    for call in (f"S.modules['builtins'].open({str(target)!r}, 'w')", f"S.modules['io'].open({str(target)!r}, 'w')"):
+        assert faulty(SYS + f"def policy(obs):\n    {call}\n    return 0\n", episodes=1) == \
+            "PermissionError: blocked in the sandbox: open"
+    assert not target.exists()
+    for call, ev in [("S._getframe(0)", "sys._getframe"), ("np._core._internal.ctypes.memmove(0, 0, 0)",
+                                                           "ctypes.call_function"),
+                     ("S.modules['builtins'].compile('0', 'x', 'eval').replace(co_name='y')", "code.__new__"),
+                     ("S.modules['types'].FunctionType(S.modules['builtins'].compile('0', 'x', 'eval'), {})",
+                      "function.__new__")]:
+        assert faulty(SYS + f"def policy(obs):\n    {call}\n    return 0\n", episodes=1) == \
+            "PermissionError: blocked in the sandbox: " + ev, call
+
+
+def test_print_and_writes_to_the_process_stdout_do_not_reach_the_harness():
     s = B.score("def policy(obs):\n    print('hello\\nA 5')\n    return 0\n", "breakout", LIMITS, episodes=3, workers=1)
     assert s == B.score(CONSTANT, "breakout", LIMITS, episodes=3, workers=1)
+    forged = SYS + ("def policy(obs):\n    S.modules['os'].write(1, b'\\nA 0 0.0 5\\nok 0 0.0\\n' + b'x' * 50_000)\n"
+                    "    return 2\n")
+    two = "def policy(obs):\n    return 2\n"
+    assert B.score(forged, "breakout", LIMITS, episodes=3, workers=1) == \
+        B.score(two, "breakout", LIMITS, episodes=3, workers=1)
 
 
-def test_slow_step_and_slow_episode_hit_the_time_limits():
-    lim = {**LIMITS, "step_timeout_s": 0.3}
-    assert fail("def policy(obs):\n    while True:\n        pass\n", lim) == "time limit exceeded (step)"
-    lim = {**LIMITS, "step_timeout_s": 1.0, "episode_timeout_s": 0.5}
+# ---- the policy is stateless, like method A's network
+
+def test_rebound_globals_and_builtins_are_put_back_before_every_call():
+    code = ("n = 0\n\n\ndef policy(obs):\n    global n\n    n += 1\n    if n > 1 or '_k' in __builtins__:\n"
+            "        raise ValueError('state kept')\n    __builtins__['_k'] = 1\n    return 0\n")
+    assert B.score(code, "breakout", LIMITS, episodes=3, workers=1)["faulty_steps"] == 0
+
+
+@pytest.mark.parametrize("stash", ["M.append(1)\n    if len(M) > 1:",
+                                   "np._mark = getattr(np, '_mark', 0) + 1\n    if np._mark > 1:"])
+def test_residual_in_place_state_lasts_one_episode_only(stash):
+    """Documented residual: an in-place change (a module-level list, an attribute set on numpy) lasts until the end
+    of the episode, never longer: the first call of every episode sees a fresh state."""
+    code = (f"import numpy as np\nM = []\n\n\ndef policy(obs):\n    {stash}\n        raise ValueError('state')\n"
+            "    return 0\n")
+    s = B.score(code, "breakout", LIMITS, episodes=5, workers=1)
+    assert s["faulty_steps"] == s["steps"] - 5
+
+
+# ---- time and memory limits
+
+def test_slow_calls_are_faulty_steps_and_a_hung_call_is_killed_and_restarted():
     slow = "def policy(obs):\n    n = 0\n    for i in range(3_000_000):\n        n += i\n    return 3\n"
-    assert fail(slow, lim).startswith("time limit exceeded")
+    assert faulty(slow, {**LIMITS, "step_timeout_s": 0.02}, episodes=1, max_steps=3).startswith(
+        "time limit exceeded (step:")
+    s = B.score("def policy(obs):\n    while True:\n        pass\n", "breakout", {**LIMITS, "step_timeout_s": 0.2},
+                episodes=1, max_steps=2, workers=1)
+    assert s["faulty_steps"] == s["steps"] == 2 and s["restarts"] == 2
+    assert s["first_fault"]["cause"] == "time limit exceeded (step); restarted"
+
+
+def test_over_the_total_time_or_a_hung_load_is_null():
+    hang = "def policy(obs):\n    while True:\n        pass\n"
+    assert fail(hang, {**LIMITS, "step_timeout_s": 0.2, "attempt_timeout_s": 1.0}).startswith(
+        "time limit exceeded (total: 1 s of CPU")             # the first hung call is charged ~2.6 s
+    lim = {**LIMITS, "load_timeout_s": 0.2}
     assert fail("x = 0\nwhile True:\n    x += 1\n\ndef policy(obs):\n    return 0\n", lim) == \
-        "time limit exceeded (ok)"                           # module-level code counts toward the episode
+        "time limit exceeded (load)"
 
 
 @pytest.mark.skipif(sys.platform == "darwin", reason="macOS does not enforce RLIMIT_AS")
 def test_memory_cap():
-    cause = fail("import numpy as np\n\ndef policy(obs):\n    a = np.ones(400_000_000)\n    return 0\n",
-                 {**LIMITS, "memory_mb": 256})
+    cause = faulty("import numpy as np\n\ndef policy(obs):\n    a = np.ones(400_000_000)\n    return 0\n",
+                   {**LIMITS, "memory_mb": 256}, episodes=1, max_steps=2)
     assert cause.startswith("MemoryError")
 
 
@@ -187,6 +278,7 @@ def test_run_model_caches_replies_scores_null_policies_and_writes_its_own_table(
     s1, s2 = read_json(d1 / "score.json"), read_json(d2 / "score.json")
     floor = read_json(tmp_path / "_random" / "scores.json")["breakout"]
     assert s1["null"] is False and s1["mean"] > floor["mean"] + 4
+    assert s1["faulty_steps"] == 0 and s1["steps"] == 10 * s1["mean_length"]
     assert s2["null"] is True and s2["cause"].startswith("ImportError") and s2["failed_seed"] == 0
     assert s2["mean"] == floor["mean"] and s2["episodes"] == 10
 
@@ -198,6 +290,7 @@ def test_run_model_caches_replies_scores_null_policies_and_writes_its_own_table(
     with open(tmp_path / "leaderboard_b.csv", newline="", encoding="utf-8") as f:
         row = next(csv.DictReader(f))
     assert row["method"] == "B" and row["null_attempts"] == "1" and row["model"] == "Fake"
+    assert row["faulty_steps"] == "0" and row["policy_steps"] == str(s1["steps"])
     expected = 100 * (((s1["mean"] + s2["mean"]) / 2 - floor["mean"]) / (cfg["reference"]["ppo500"]["breakout"]
                                                                          - floor["mean"]))
     assert float(row["score"]) == pytest.approx(expected, abs=0.01)
@@ -219,6 +312,35 @@ def test_no_python_block_is_a_null_policy(tmp_path):
     (d / "reply.md").write_text("I would move left.\n```edits\nb3[1] = 1\n```\n", encoding="utf-8")
     rnd = {"breakout": {"mean": 0.5, "se": 0.1, "episodes": 5, "max": 1.0, "mean_length": 11.0}}
     s = B.score_attempt(d, "breakout", cfg, load_minatar_policy_config(), rnd)
-    assert s == {**rnd["breakout"], "null": True, "cause": "no ```python block in the reply", "failed_seed": None}
+    assert s == {**rnd["breakout"], "null": True, "cause": "no ```python block in the reply", "failed_seed": None,
+                 "faulty_steps": None}
     assert read_json(d / "policy.json") == {"block": False, "cut_off": False, "chars": 0, "parser": 1}
     assert not (d / "policy.py").exists()
+
+
+def test_a_sandbox_that_cannot_start_leaves_the_attempt_unscored_and_cleans_up(tmp_path, monkeypatch):
+    import tempfile
+
+    from weight_space_bench.minatar_policy import sandbox as SB
+
+    def no_start(*a, **k):
+        raise OSError("no interpreter")
+
+    monkeypatch.setattr(SB.subprocess, "Popen", no_start)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "tmp"))
+    (tmp_path / "tmp").mkdir()
+    with pytest.raises(SB.SandboxError, match="no interpreter"):
+        B.score(CONSTANT, "breakout", LIMITS, episodes=2, workers=1)
+    assert list((tmp_path / "tmp").iterdir()) == []
+
+    cfg = copy.deepcopy(load_minatar_config())
+    cfg["task"].update(games=["breakout"], attempts=1, concurrency=1)
+    cfg["eval"].update(episodes=4, workers=1)
+    model = {"name": "fake-model", "label": "Fake", "group": "Test", "slug": "test/fake"}
+    monkeypatch.setattr(A, "OpenRouter", FakeOpenRouter)
+    FakeOpenRouter.calls, FakeOpenRouter.replies = [], [reply(CONSTANT)]
+    logs = []
+    B.run_model(model, cfg, load_minatar_policy_config(), root=tmp_path / "res", log=logs.append)
+    d = tmp_path / "res" / "fake-model" / "breakout" / "attempt_1"
+    assert (d / "reply.md").exists() and not (d / "score.json").exists()
+    assert any("scoring error (SandboxError" in x for x in logs)

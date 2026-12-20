@@ -1,8 +1,11 @@
 # Fork addition, method B: the model writes a Python policy(obs) instead of the network's weights.
 # Games, attempts, episodes, seeds, step cut-off and normalization come from config/minatar.toml (the same as the
 # leaderboard test); only the sandbox limits below are specific to method B. Changing them changes the settings hash.
+# Time limits are in CPU time of the policy's process; a call still running after 3x + 2 s of wall-clock time is
+# killed (the process restarts, the call counts as a faulty step).
 
 [sandbox]
-step_timeout_s = 1.0         # one policy(obs) call
-episode_timeout_s = 60.0     # one whole episode (code load + up to 10,000 calls)
+load_timeout_s = 10.0        # loading the code (module level), at the start of every episode
+step_timeout_s = 1.0         # one policy(obs) call; over it, the call is a faulty step (random action)
+attempt_timeout_s = 3600.0   # all the loads and calls of the 1,000 episodes; over it, the attempt is null
 memory_mb = 1024             # memory cap of the policy's process

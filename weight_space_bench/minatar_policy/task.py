@@ -5,8 +5,11 @@ format), the same system message, models, effort and output budget, one reply, n
 Only the output instruction changes: a ```python block defining policy(obs) -> int instead of an ```edits block.
 
 The policy plays the same 1,000 episodes (same seeds, sticky actions 0.1, cut at 10,000 steps) in a sandbox
-(sandbox.py). A policy that cannot be read, fails, returns an invalid action or exceeds a time limit in any episode
-is scored as random play, exactly as an unreadable network is the all-zero network in method A.
+(sandbox.py), stateless like method A's network. A call that fails, returns an invalid action or exceeds its time
+limit is replaced by the action method A's all-zero network would take at that step (uniform, from the same
+per-episode generator), and counted in score.json (faulty_steps). A policy that cannot be read or loaded, or that
+exceeds the attempt's total CPU time, is scored as random play, exactly as an unreadable network is the all-zero
+network in method A.
 
 results/minatar_policy/<model>/<game>/attempt_<k>/
   prompt.txt  reply.md  response.json      as in method A (same client, same cost accounting)
@@ -17,7 +20,6 @@ import hashlib
 import json
 import os
 import re
-import time
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 
 import numpy as np
@@ -27,6 +29,8 @@ from ..minatar import edits as E
 from ..minatar import play as P
 from ..minatar import task as A
 from .sandbox import PolicyFailure, Sandbox
+
+UNIFORM = np.exp(np.zeros(6)) / np.exp(np.zeros(6)).sum()   # method A's all-zero network: softmax of zero logits
 
 PARSER_VERSION = 1
 BLOCK = re.compile(r"```python[^\n]*\n(.*?)(```|\Z)", re.S)
@@ -43,21 +47,22 @@ POLICY = ("THE POLICY: a Python 3 function policy(obs) -> int, called once per g
           "booleans of shape (10, 10, 6): obs[row, column, channel] is the input described under THE INPUT (input "
           "number i is obs.reshape(600)[i]). It returns the action number, an int from 0 to 5. The code may import "
           "only math, random and numpy; it cannot read or write files, use the network or start other programs. It "
-          "is loaded afresh at the start of every episode (module-level variables persist within one episode only), "
-          "with random and numpy.random seeded per episode. Each call must return within {step:g} s and a whole "
-          "episode within {episode:g} s.")
+          "must depend only on obs: any state is discarded (module-level variables are put back before every call "
+          "and the code is loaded afresh at the start of every episode), and random and numpy.random are seeded per "
+          "episode. Time limits, in CPU time: {load:g} s to load the code, {step:g} s per call, and {total:g} s for "
+          "all the calls of the 1,000 episodes together.")
 SCORED = ("HOW YOUR POLICY IS SCORED: its mean score per episode over 1,000 episodes, each action being the one your "
           "function returns (with the sticky actions above); an episode also stops after 10,000 steps. It is "
           "compared with networks trained by reinforcement learning on this game (multilayer perceptrons with 600 "
-          "inputs, two hidden layers of 32 units and 6 outputs). If the code cannot be read, raises an error, returns "
-          "anything but an int from 0 to 5 or exceeds a time limit in any episode, it is scored as random play "
-          "(uniformly random actions).")
+          "inputs, two hidden layers of 32 units and 6 outputs). A call that raises an error, returns anything but an "
+          "int from 0 to 5 or exceeds its time limit is replaced by a uniformly random action. If the code cannot be "
+          "read or loaded, or the calls exceed the total time limit, the policy is scored as random play (uniformly "
+          "random actions).")
 WRITE = ("HOW TO WRITE THE POLICY (nothing is run before scoring). Write a code block whose opening line is three "
          "backticks followed by the word python, holding the whole module: imports, helpers and the function "
          "policy(obs). Only the LAST python block of your reply is read.\n\n"
          "```python\nimport numpy as np\n\n\ndef policy(obs):\n"
-         "    cells = np.argwhere(obs[:, :, 0])   # (row, column) of every cell of channel 0\n"
-         "    return 0                            # the action number\n```")
+         "    return 0   # the action number\n```")
 
 
 def prompt(game, pcfg):
@@ -72,7 +77,8 @@ def prompt(game, pcfg):
     channels = next(line for line in tail.split("\n") if line.startswith("How the 6 channels"))
     sb = pcfg["sandbox"]
     return "\n\n".join([TASK, "THE GAME:" + game_part + "\n" + OUTPUT + "\n" + channels,
-                        POLICY.format(step=sb["step_timeout_s"], episode=sb["episode_timeout_s"]), SCORED, WRITE])
+                        POLICY.format(load=sb["load_timeout_s"], step=sb["step_timeout_s"],
+                                      total=sb["attempt_timeout_s"]), SCORED, WRITE])
 
 
 def settings_hash(cfg, pcfg):
@@ -92,14 +98,15 @@ def last_block(text):
 
 
 def _episodes(args):
-    """Worker: play `seeds` with the policy in one sandbox -> {"results": [(score, steps)], "failure": ...}."""
-    game, code, seeds, max_steps, limits = args
+    """Worker: play `seeds` with the policy in one sandbox, within `budget` CPU seconds ->
+    {"results": [(score, steps)], "faults", "first_fault", "cpu", "restarts", "failure"}."""
+    game, code, seeds, max_steps, limits, budget = args
     env = P._env(game)
     src = [[env.env.channels[n] for n in names] for names in P.CHANNELS[game]]
-    out, s = [], None
+    out = {"results": [], "faults": 0, "first_fault": None, "cpu": 0.0, "restarts": 0, "failure": None}
+    s = None
     try:
-        with Sandbox(limits) as box:
-            box.load(code)
+        with Sandbox(limits, code) as box:
             for s in seeds:
                 env.seed(int(s))
                 env.reset()
@@ -107,32 +114,45 @@ def _episodes(args):
                 # inherits it, so its scores shift slightly with the worker count. Reset it: every episode starts
                 # as on a fresh environment and the score does not depend on `workers`.
                 env.last_action = 0
-                deadline = time.monotonic() + float(limits["episode_timeout_s"])
-                box.episode(s, deadline)
+                rng = np.random.default_rng([1, int(s)])     # method A's per-episode sampling generator
+                out["cpu"] += box.episode(s)
                 total, steps, done = 0.0, 0, False
                 while not done and steps < max_steps:
+                    if out["cpu"] > budget:
+                        raise PolicyFailure(f"time limit exceeded (total: {budget:g} s of CPU for these episodes)")
                     st = env.state()
                     x = np.zeros((10, 10, 6), bool)          # the same observation as method A's network input
                     for ch, idx in enumerate(src):
                         if idx:
                             x[:, :, ch] = st[:, :, idx].any(-1)
-                    r, done = env.act(box.act(x, deadline))
+                    a, used, cause = box.act(x)
+                    out["cpu"] += used
+                    if a is None:                            # the all-zero network's action at this step
+                        a = int(rng.choice(6, p=UNIFORM))
+                        out["faults"] += 1
+                        if out["first_fault"] is None:
+                            out["first_fault"] = {"seed": int(s), "step": steps, "cause": cause}
+                    r, done = env.act(a)
                     total += r
                     steps += 1
-                out.append((total, steps))
+                out["results"].append((total, steps))
+            out["restarts"] = box.restarts
     except PolicyFailure as e:
-        return {"results": out, "failure": {"seed": s, "cause": str(e)}}
-    return {"results": out, "failure": None}
+        out["failure"] = {"seed": None if s is None else int(s), "cause": str(e)}
+    return out
 
 
 def score(code, game, limits, episodes=1000, seed=0, max_steps=10000, workers=0):
-    """-> method A's score fields {"mean", "se", "episodes", "max", "mean_length"}, or {"failure": {seed, cause}}
-    (the failure on the lowest seed). Episodes are independent (fresh load, seeded RNGs), so the result does not
-    depend on `workers`."""
+    """-> method A's score fields {"mean", "se", "episodes", "max", "mean_length"} plus "steps", "faulty_steps",
+    "first_fault", "restarts" (no timing: the result must be reproducible); or {"failure": {seed, cause}} (the
+    failure on the lowest seed). Episodes are independent (fresh load, seeded RNGs, fallback actions from
+    per-episode generators), so the result does not depend on `workers` (only a policy near a time limit can tip
+    either way)."""
     seeds = list(range(seed, seed + episodes))
     workers = workers or max(1, (os.cpu_count() or 2) - 1)
     chunks = [seeds[i::workers] for i in range(workers) if seeds[i::workers]]
-    jobs = [(game, code, c, max_steps, limits) for c in chunks]
+    total = float(limits["attempt_timeout_s"])
+    jobs = [(game, code, c, max_steps, limits, total * len(c) / episodes) for c in chunks]
     if len(jobs) == 1:
         parts = [_episodes(jobs[0])]
     else:
@@ -144,8 +164,12 @@ def score(code, game, limits, episodes=1000, seed=0, max_steps=10000, workers=0)
     res = [x for p in parts for x in p["results"]]
     r = np.array([x[0] for x in res])
     n = np.array([x[1] for x in res])
+    firsts = [p["first_fault"] for p in parts if p["first_fault"]]
     return {"mean": float(r.mean()), "se": float(r.std(ddof=1) / np.sqrt(len(r))) if len(r) > 1 else 0.0,
-            "episodes": len(r), "max": float(r.max()), "mean_length": float(n.mean())}
+            "episodes": len(r), "max": float(r.max()), "mean_length": float(n.mean()), "steps": int(n.sum()),
+            "faulty_steps": sum(p["faults"] for p in parts),
+            "first_fault": min(firsts, key=lambda f: (f["seed"], f["step"])) if firsts else None,
+            "restarts": sum(p["restarts"] for p in parts)}
 
 
 def random_floor(cfg, root=None, log=print):
@@ -182,7 +206,8 @@ def score_attempt(d, game, cfg, pcfg, rnd):
                   workers=ev["workers"])
     if "failure" in s:
         f = s["failure"]
-        s = {**rnd[game], "null": True, "cause": f["cause"], "failed_seed": f["seed"]}
+        s = {**rnd[game], "null": True, "cause": f["cause"], "failed_seed": f["seed"],
+             "faulty_steps": None}
     else:
         s = {**s, "null": False, "cause": None, "failed_seed": None}
     write_json(d / "score.json", s)
@@ -219,8 +244,13 @@ def run_model(model_cfg, cfg, pcfg, root=None, log=print):
     for g, k, d in jobs:
         if not (d / "reply.md").exists() or (d / "score.json").exists():
             continue
-        rnd = rnd or random_floor(cfg, base, log)
-        s = score_attempt(d, g, cfg, pcfg, rnd)
-        tail = f"NULL policy ({s['cause']})" if s["null"] else f"+/- {s['se']:.1f}"
+        try:
+            rnd = rnd or random_floor(cfg, base, log)
+            s = score_attempt(d, g, cfg, pcfg, rnd)
+        except Exception as e:  # noqa: BLE001 - a harness error (not the policy's) leaves it unscored; rerun retries
+            log(f"  {model_cfg['name']} {g} #{k}: scoring error ({type(e).__name__}: {e}); rerun to retry")
+            continue
+        tail = (f"NULL policy ({s['cause']})" if s["null"]
+                else f"+/- {s['se']:.1f}, {s['faulty_steps']} faulty steps of {s['steps']}")
         log(f"  {model_cfg['name']} {g} #{k}: score {s['mean']:.1f} {tail}")
 
