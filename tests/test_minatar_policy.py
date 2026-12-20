@@ -58,7 +58,7 @@ def test_prompt_keeps_game_and_input_and_swaps_output_instruction(game):
         assert gone not in b
     assert "policy(obs) -> int" in b and "shape (10, 10, 6)" in b
     assert "must depend only on obs: any state is discarded" in b
-    assert "10 s to load the code, 1 s per call, and 3600 s for all the calls" in b
+    assert "10 s to load the code, 1 s per call, and 10000 s for all the calls" in b
     assert b.rstrip().endswith("def policy(obs):\n    return 0   # the action number\n```")
     assert "argwhere" not in b[b.index("THE POLICY:"):]      # no coding hint that method A's prompt lacks
 

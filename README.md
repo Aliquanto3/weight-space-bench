@@ -117,8 +117,9 @@ The policy plays the same 1,000 seeded episodes in a sandbox:
 - the policy is stateless, like the network: its module's globals are put back before every call, and every episode
   starts on a fresh load with all module namespaces restored. Residual: an in-place change to a mutable object (a
   list held by the module, a mutable default argument) lasts until the end of the episode;
-- time limits in CPU time of the child, per load, per call and for the whole attempt, and a memory cap
-  (`config/minatar_policy.toml`); a call that hangs is killed after 3x + 2 s of wall-clock time and the child restarts.
+- time limits in CPU time of the child, per load (10 s), per call (1 s) and for the whole attempt (10,000 s, i.e.
+  1 ms per step at the worst case of 1,000 episodes of 10,000 steps: method A has no time limit, so a good policy
+  with long episodes must not be nulled by the budget), and a memory cap (`config/minatar_policy.toml`); a call that hangs is killed after 3x + 2 s of wall-clock time and the child restarts.
 
 A call that fails, returns an invalid action or runs over time is a *faulty step*: the harness plays the action that
 method A's all-zero network would take at that step (uniform, from the same per-episode generator) and counts it
