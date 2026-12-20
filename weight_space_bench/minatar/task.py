@@ -35,13 +35,14 @@ def settings_hash(cfg):
     return hashlib.sha256(blob.encode()).hexdigest()[:12]
 
 
-def ask(model_cfg, game, d):
-    """One reply (skipped if already saved). Returns True when the reply is usable."""
+def ask(model_cfg, game, d, text=None):
+    """One reply (skipped if already saved). Returns True when the reply is usable. `text` replaces the game's
+    prompt (method B of the fork sends its own; the leaderboard test never passes it)."""
     if (d / "reply.md").exists():
         return True
     if (d / "invalid.json").exists():
         return False
-    p = prompt(game)
+    p = prompt(game) if text is None else text
     (d / "prompt.txt").write_text(p, encoding="utf-8")
     client = OpenRouter(model_cfg)
     t0 = time.time()

@@ -103,6 +103,34 @@ The leaderboard is written to `results/minatar/`:
 
 The published copy of the latest results is in [`leaderboard/`](leaderboard/).
 
+## Method B (fork)
+
+This fork adds a control, **method B**: under the same conditions as the leaderboard test (same game prompt, system
+message, models, effort, 64k budget, one reply, no tools, nothing run), the model writes a Python function
+`policy(obs) -> int` instead of the network's weights. `obs` is the network's input as a `(10, 10, 6)` boolean array.
+The policy plays the same 1,000 seeded episodes in a sandbox:
+
+- an isolated child process (`python -I`), started in an empty temporary directory;
+- only `math`, `random` and `numpy` can be imported;
+- an audit hook blocks files, sockets, processes and ctypes;
+- time limits per step and per episode, and a memory cap (`config/minatar_policy.toml`).
+
+A policy that can't be read, crashes, returns an invalid action or runs out of time is scored as random play, just as
+an unreadable network is the all-zero network. Scores use the same normalization and the same median as the
+leaderboard. Results go to `results/minatar_policy/` (`leaderboard_b.md`, `leaderboard_b.csv`), apart from method A's
+results and from `leaderboard/`.
+
+```bash
+python -m weight_space_bench policy prompt breakout          # show the method B prompt (no API call)
+python -m weight_space_bench policy run claude-sonnet-5.5     # ask + score; rerun to resume without paying twice
+python -m weight_space_bench policy leaderboard
+python -m pytest tests                                         # no API call: saved fake replies
+```
+
+Method B changes what the model is asked to write, so its results are never ranked with method A's. MinAtar
+(GPL-3.0) is still installed from PyPI and not bundled here. The fork's code stays under the MIT License, and nothing
+is sold.
+
 ## Models
 
 The models are listed in `config/models.toml`. To add one, add a `[[model]]` block.

@@ -10,6 +10,9 @@ Test 1 (the leaderboard), Experiment 5 of the paper: write MinAtar policy networ
 Optional test (needs a Linux GPU; not on the leaderboard yet), Experiment 8: edit Qwen3.5-0.8B for math.
   python -m weight_space_bench math-edit --help
 
+Fork addition, method B: the model writes a Python policy(obs) instead of the weights (same games and scoring).
+  python -m weight_space_bench policy run <model|all>   then   python -m weight_space_bench policy leaderboard
+
 Models: the [[model]] entries of config/models.toml. Settings: config/minatar.toml.
 """
 import argparse
@@ -21,6 +24,9 @@ def main():
         sys.argv = [sys.argv[0]] + sys.argv[2:]
         from .math_edit.cli import main as math_main
         return math_main()
+    if len(sys.argv) > 1 and sys.argv[1] == "policy":            # fork addition: method B (Python policies)
+        from .minatar_policy.cli import main as policy_main
+        return policy_main(sys.argv[2:])
     from .config import load_minatar_config, load_models, model_by_name
     ap = argparse.ArgumentParser(prog="weight-space-bench", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)

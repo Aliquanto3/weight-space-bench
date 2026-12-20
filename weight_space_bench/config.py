@@ -12,6 +12,8 @@ RESULTS = Path(os.environ.get("WSB_RESULTS", ROOT / "results"))
 # ---- test 1: write MinAtar policies from scratch (exp 5) -- the leaderboard test
 MINATAR_ASSETS = PKG / "minatar" / "assets"
 MINATAR_RESULTS = RESULTS / "minatar"
+# ---- fork: method B, the model writes a Python policy instead of the weights (same games, same scoring)
+MINATAR_POLICY_RESULTS = RESULTS / "minatar_policy"
 
 # ---- optional test: edit Qwen3.5-0.8B for math (exp 8) -- needs a GPU, not on the leaderboard yet
 MATH_ASSETS = PKG / "math_edit" / "assets"
@@ -36,6 +38,10 @@ def load_config(path=None):
 
 def load_minatar_config(path=None):
     return _toml(path or ROOT / "config" / "minatar.toml")
+
+
+def load_minatar_policy_config(path=None):
+    return _toml(path or ROOT / "config" / "minatar_policy.toml")
 
 
 def load_models(path=None):
